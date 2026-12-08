@@ -1,9 +1,16 @@
 """Tests for the conversation platform's setup."""
 
-from unittest.mock import MagicMock
+import asyncio
+from contextlib import contextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from custom_components.extended_openai_conversation.const import (
+    CONF_CANCEL_ACTIVE_CONVERSATION,
+    CONF_FUNCTION_TOOLS,
+    INTERNAL_FUNCTION_NAMES,
+)
 from custom_components.extended_openai_conversation.conversation import (
     ExtendedOpenAIAgentEntity,
     async_setup_entry,
@@ -97,6 +104,106 @@ def test_agent_entity_supports_all_languages():
     assert entity.supported_languages == MATCH_ALL
 
 
+async def test_new_turn_cancels_active_turn_for_same_conversation():
+    """The newest message replaces a stuck turn in the same conversation."""
+    subentry = _mock_subentry("conversation", "sub_1")
+    subentry.data = {CONF_CANCEL_ACTIVE_CONVERSATION: True}
+    entity = ExtendedOpenAIAgentEntity(MagicMock(), subentry)
+    entity.hass = MagicMock()
+    chat_log = MagicMock()
+    chat_log.content = [MagicMock(role="system")]
+    first_started = asyncio.Event()
+    first_cancelled = asyncio.Event()
+    second_result = MagicMock()
+
+    @contextmanager
+    def fake_session(_hass, conversation_id):
+        yield MagicMock(conversation_id=conversation_id)
+
+    @contextmanager
+    def fake_chat_log(_hass, _session, user_input):
+        chat_log.content.append(MagicMock(role="user", content=user_input.text))
+        yield chat_log
+
+    async def handle_message(user_input, _chat_log):
+        if user_input.text == "first":
+            first_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                first_cancelled.set()
+                raise
+        return second_result
+
+    first_input = MagicMock(conversation_id="conversation-1", text="first")
+    second_input = MagicMock(conversation_id="conversation-1", text="second")
+
+    with (
+        patch(
+            "custom_components.extended_openai_conversation.conversation."
+            "async_get_chat_session",
+            side_effect=fake_session,
+        ),
+        patch(
+            "custom_components.extended_openai_conversation.conversation."
+            "async_get_chat_log",
+            side_effect=fake_chat_log,
+        ),
+        patch.object(
+            entity,
+            "_async_handle_message",
+            new=AsyncMock(side_effect=handle_message),
+        ),
+    ):
+        first_task = asyncio.create_task(entity.async_process(first_input))
+        await first_started.wait()
+        result = await entity.async_process(second_input)
+
+    with pytest.raises(asyncio.CancelledError):
+        await first_task
+
+    assert result is second_result
+    assert first_cancelled.is_set()
+    assert [content.content for content in chat_log.content[1:]] == ["second"]
+    assert entity._active_conversation_tasks == {}
+
+
+async def test_new_turn_does_not_cancel_when_disabled():
+    """A new turn does not cancel the active turn when replacement is disabled."""
+    entity = ExtendedOpenAIAgentEntity(
+        MagicMock(), _mock_subentry("conversation", "sub_1")
+    )
+    entity.hass = MagicMock()
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    first_cancelled = False
+
+    async def process_turn(user_input):
+        nonlocal first_cancelled
+        if user_input.text == "first":
+            first_started.set()
+            try:
+                await release_first.wait()
+            except asyncio.CancelledError:
+                first_cancelled = True
+                raise
+        return user_input.text
+
+    first_input = MagicMock(conversation_id="conversation-1", text="first")
+    second_input = MagicMock(conversation_id="conversation-1", text="second")
+
+    with patch.object(entity, "_async_process_turn", side_effect=process_turn):
+        first_task = asyncio.create_task(entity.async_process(first_input))
+        await first_started.wait()
+        assert await entity.async_process(second_input) == "second"
+        assert not first_task.done()
+        release_first.set()
+        assert await first_task == "first"
+
+    assert first_cancelled is False
+    assert entity._active_conversation_tasks == {}
+
+
 def test_get_function_tools_returns_default_when_unconfigured():
     """With no function_tools option set, the built-in default toolset is used."""
     from custom_components.extended_openai_conversation.const import (
@@ -133,6 +240,53 @@ def test_get_function_tools_adds_mcp_for_assigned_servers():
     assert tools[0]["function"] == {
         "type": "mcp",
         "server_ids": ["weather", "home"],
+    }
+
+
+@pytest.mark.parametrize("strategy", ["retrieve", "retrieve_compact"])
+def test_get_function_tools_adds_recall_only_for_retrieval_agents(strategy):
+    """Embedding retrieval exposes scoped context recall to the model."""
+    from custom_components.extended_openai_conversation.const import (
+        CONF_CONTEXT_TRUNCATE_STRATEGY,
+        CONF_EMBEDDINGS,
+        CONF_FUNCTION_TOOLS,
+        DEFAULT_CONTEXT_RECALL_MAX_RESULTS,
+        DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+        DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+        DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+        DEFAULT_EMBEDDING_CHUNK_SIZE,
+    )
+
+    subentry = _mock_subentry("conversation", "sub_1")
+    subentry.data = {
+        CONF_FUNCTION_TOOLS: "[]",
+        CONF_CONTEXT_TRUNCATE_STRATEGY: strategy,
+    }
+    entry = MagicMock(entry_id="endpoint-1")
+    entry.data = {CONF_EMBEDDINGS: {}}
+    entity = ExtendedOpenAIAgentEntity(entry, subentry)
+
+    tools = entity._get_function_tools()
+
+    assert len(tools) == 2
+    assert tools[0]["spec"]["name"] == "context_recall"
+    assert tools[0]["function"] == {
+        "type": "context_recall",
+        "entry_id": "endpoint-1",
+        "agent_id": "sub_1",
+        "max_tokens": DEFAULT_CONTEXT_RECALL_MAX_TOKENS,
+        "max_results": DEFAULT_CONTEXT_RECALL_MAX_RESULTS,
+        "embedding_chunk_size": DEFAULT_EMBEDDING_CHUNK_SIZE,
+        "close_match_tolerance": None,
+        "snapshot_ttl_turns": DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TURNS,
+        "snapshot_ttl_time": DEFAULT_CONTEXT_RECALL_SNAPSHOT_TTL_TIME,
+        "rerank": False,
+    }
+    assert tools[1]["spec"]["name"] == "browse_recalled_context"
+    assert tools[1]["function"] == {
+        "type": "browse_recalled_context",
+        "entry_id": "endpoint-1",
+        "agent_id": "sub_1",
     }
 
 
@@ -183,17 +337,19 @@ def test_get_function_tools_unknown_function_type_raises():
         entity._get_function_tools()
 
 
-def test_get_function_tools_rejects_reserved_mcp_name():
-    """A custom function cannot replace the generated MCP dispatcher."""
-    from custom_components.extended_openai_conversation.const import CONF_FUNCTION_TOOLS
-
-    custom_yaml = """
+@pytest.mark.parametrize(
+    "reserved_name",
+    sorted(INTERNAL_FUNCTION_NAMES),
+)
+def test_get_function_tools_rejects_reserved_internal_name(reserved_name):
+    """A custom function cannot replace an integration-managed function."""
+    custom_yaml = f"""
 - spec:
-    name: mcp
+    name: {reserved_name}
     description: A conflicting custom function
     parameters:
       type: object
-      properties: {}
+      properties: {{}}
   function:
     type: template
     value_template: "conflict"
@@ -202,32 +358,39 @@ def test_get_function_tools_rejects_reserved_mcp_name():
     subentry.data = {CONF_FUNCTION_TOOLS: custom_yaml}
     entity = ExtendedOpenAIAgentEntity(MagicMock(), subentry)
 
-    with pytest.raises(InvalidFunction, match="mcp"):
+    with pytest.raises(InvalidFunction, match=reserved_name):
         entity._get_function_tools()
 
 
-def test_get_function_tools_rejects_custom_mcp_type_alias():
-    """A renamed custom function cannot alias the internal MCP dispatcher."""
-    from custom_components.extended_openai_conversation.const import CONF_FUNCTION_TOOLS
-
-    custom_yaml = """
+@pytest.mark.parametrize(
+    "reserved_type",
+    sorted(INTERNAL_FUNCTION_NAMES),
+)
+def test_get_function_tools_rejects_reserved_internal_type_alias(reserved_type):
+    """Renaming an internal function type cannot bypass its reservation."""
+    custom_yaml = f"""
 - spec:
-    name: custom_dispatcher
-    description: A renamed MCP dispatcher
+    name: custom_internal_tool
+    description: A renamed internal function
     parameters:
       type: object
-      properties: {}
+      properties: {{}}
   function:
-    type: mcp
-    server_ids:
-      - unassigned-server
+    type: {reserved_type}
 """
     subentry = _mock_subentry("conversation", "sub_1")
     subentry.data = {CONF_FUNCTION_TOOLS: custom_yaml}
     entity = ExtendedOpenAIAgentEntity(MagicMock(), subentry)
 
-    with pytest.raises(InvalidFunction, match="mcp"):
+    with pytest.raises(InvalidFunction, match=reserved_type):
         entity._get_function_tools()
+
+
+def test_reserved_internal_function_names_are_registered():
+    """Every reserved internal function name resolves through the registry."""
+    from custom_components.extended_openai_conversation.functions import FUNCTIONS
+
+    assert FUNCTIONS.keys() >= INTERNAL_FUNCTION_NAMES
 
 
 def test_build_system_prompt_renders_template_with_context(hass):
@@ -298,8 +461,6 @@ def test_build_system_prompt_uses_empty_mcp_template_defaults(hass):
     entity.skill_manager.get_all_skills.return_value = []
     hass.data["template.environment"] = TemplateEnvironment(hass)
 
-    result = entity._build_system_prompt(
-        [], MagicMock(device_id=None), MagicMock()
-    )
+    result = entity._build_system_prompt([], MagicMock(device_id=None), MagicMock())
 
     assert result == "beforeafter"
