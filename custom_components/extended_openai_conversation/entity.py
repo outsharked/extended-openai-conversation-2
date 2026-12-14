@@ -151,6 +151,37 @@ _GENERIC_TOOL_ERROR_MESSAGES = {
     ),
 }
 
+# Reserved function argument: the reply the model wants spoken once the call
+# succeeds. When every tool call of a turn carries one and none fails, it is
+# used as the final answer and the follow-up request to the LLM is skipped.
+FINAL_RESPONSE_ARG = "final_response"
+
+
+def _get_final_response(tool_input: llm.ToolInput) -> str | None:
+    """Return the model's pre-written reply for a tool call, if it gave one."""
+    args = tool_input.tool_args
+    if not isinstance(args, dict):
+        return None
+    value = args.get(FINAL_RESPONSE_ARG)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
+
+
+def _result_has_error(result: Any) -> bool:
+    """Return True if a function result reports a failure.
+
+    Native service calls report failures as {"error": ...} entries instead of
+    raising, and MCP tool results flag them with "is_error", so look for those
+    keys in the result or in any item of a list.
+    """
+    if isinstance(result, dict):
+        return "error" in result or result.get("is_error") is True
+    if isinstance(result, list):
+        return any(_result_has_error(item) for item in result)
+    return False
+
+
 _SUPPORTED_IMAGE_MIME_TYPES = {
     "image/gif",
     "image/jpeg",
@@ -1263,7 +1294,11 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
             if pending_tool_calls:
                 _LOGGER.info("Response Tool Calls %s", pending_tool_calls)
 
-            # Execute custom functions
+            # Execute custom functions. Collect the replies the model wrote in
+            # advance; they stand in for the follow-up request only if every
+            # call carries one and succeeds.
+            final_responses: list[str] = []
+            use_final_responses = bool(pending_tool_calls)
             for tool_input in pending_tool_calls:
                 error_reporting = self.subentry.data.get(
                     CONF_TOOL_ERROR_REPORTING, DEFAULT_TOOL_ERROR_REPORTING
@@ -1287,9 +1322,14 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     chat_log.async_add_assistant_content_without_tools(
                         tool_result_content
                     )
+                    use_final_responses = False
                     continue
 
-                tool_result_content, media_parts = await self._execute_function_tool(
+                (
+                    tool_result_content,
+                    media_parts,
+                    failed,
+                ) = await self._execute_function_tool(
                     function_tool,
                     tool_input,
                     chat_log,
@@ -1300,6 +1340,25 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 chat_log.async_add_assistant_content_without_tools(tool_result_content)
                 if media_parts:
                     tool_media_parts[tool_input.id] = media_parts
+
+                final_response = _get_final_response(tool_input)
+                if final_response is None or failed:
+                    use_final_responses = False
+                else:
+                    final_responses.append(final_response)
+
+            if use_final_responses:
+                _LOGGER.debug(
+                    "All tool calls succeeded with a final_response; "
+                    "skipping the follow-up request"
+                )
+                chat_log.async_add_assistant_content_without_tools(
+                    conversation.AssistantContent(
+                        agent_id=self.entity_id,
+                        content=" ".join(final_responses),
+                    )
+                )
+                break
 
             # Update messages for the next tool-call iteration.
             messages = await _build_request_messages()
@@ -1475,8 +1534,13 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
             ChatCompletionContentPartImageParam
             | ChatCompletionContentPartInputAudioParam
         ],
+        bool,
     ]:
-        """Execute a custom function."""
+        """Execute a custom function.
+
+        Return the tool result, any media parts extracted from an MCP result,
+        and whether the function reported a failure.
+        """
         arguments: dict[str, Any] = tool_input.tool_args
         error_reporting = self.subentry.data.get(
             CONF_TOOL_ERROR_REPORTING, DEFAULT_TOOL_ERROR_REPORTING
@@ -1500,7 +1564,11 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     exception_name=str(parse_error.get("exception", "ValueError")),
                 ),
                 [],
+                True,
             )
+        if FINAL_RESPONSE_ARG in arguments:
+            # Reserved for the conversation loop; never pass it to functions
+            arguments = {k: v for k, v in arguments.items() if k != FINAL_RESPONSE_ARG}
         function_config = function_tool["function"]
         if function_config["type"] in CONTEXT_MANAGEMENT_FUNCTION_NAMES:
             function_config = {
@@ -1559,6 +1627,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
             return (
                 _tool_error_content(self.entity_id, tool_input, err, error_reporting),
                 media_parts,
+                True,
             )
         except Exception as err:  # pylint: disable=broad-except
             return (
@@ -1573,6 +1642,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     log_traceback=True,
                 ),
                 media_parts,
+                True,
             )
 
         try:
@@ -1598,6 +1668,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     data=result_data,
                 ),
                 media_parts,
+                _result_has_error(result),
             )
         except Exception as err:  # pylint: disable=broad-except
             return (
@@ -1613,6 +1684,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     log_traceback=True,
                 ),
                 [],
+                True,
             )
 
     def should_run_in_background(self, arguments: dict[str, Any]) -> bool:
