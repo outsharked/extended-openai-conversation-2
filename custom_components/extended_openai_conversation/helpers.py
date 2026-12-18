@@ -159,6 +159,11 @@ def _convert_to_template(
             _convert_to_template(setting, template_keys, hass, parents)
 
 
+def _preload_openai_chat_resources(client: AsyncClient) -> None:
+    """Initialize lazily imported OpenAI chat resources off the event loop."""
+    _ = client.chat.completions
+
+
 async def get_authenticated_client(
     hass: HomeAssistant,
     api_key: str,
@@ -188,6 +193,8 @@ async def get_authenticated_client(
             # Legacy HTTPX clients are supported at runtime only.
             http_client=cast(Any, get_async_client(hass)),
         )
+
+    await hass.async_add_executor_job(_preload_openai_chat_resources, client)
 
     if skip_authentication:
         return client
