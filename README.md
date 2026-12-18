@@ -3,6 +3,13 @@
 [![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
 [![GitHub Release](https://img.shields.io/github/v/release/outsharked/extended-openai-conversation-2)](https://github.com/outsharked/extended-openai-conversation-2/releases)
 
+> [!IMPORTANT]
+> **This repo is moving to a new owner, [@shopsD](https://github.com/shopsD)**,
+> who will be maintaining it from here on. The new address will be
+> `https://github.com/shopsD/extended-openai-conversation-2`. GitHub should
+> redirect the old address after the move, but if HACS stops showing updates,
+> remove the custom repository and add it again using the new address.
+
 This is custom component of Home Assistant.
 
 > **This is a continuation of
