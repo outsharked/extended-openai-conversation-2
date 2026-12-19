@@ -168,17 +168,26 @@ def _get_final_response(tool_input: llm.ToolInput) -> str | None:
     return value.strip()
 
 
-def _result_has_error(result: Any) -> bool:
-    """Return True if a function result reports a failure.
+def _declares_final_response(function_tool: dict[str, Any]) -> bool:
+    """Return True if the function's spec opts into the final_response argument."""
+    properties = function_tool["spec"].get("parameters", {}).get("properties", {})
+    return isinstance(properties, dict) and FINAL_RESPONSE_ARG in properties
 
-    Native service calls report failures as {"error": ...} entries instead of
-    raising, and MCP tool results flag them with "is_error", so look for those
-    keys in the result or in any item of a list.
+
+def _result_succeeded(result: Any) -> bool:
+    """Return True only if a function result positively reports success.
+
+    The absence of an error is not enough: an empty execute_services list, a
+    delayed call ("Scheduled") or a free-form result does not prove that
+    anything ran. Native service calls report {"success": True} per call and
+    MCP tool results carry "is_error": False.
     """
-    if isinstance(result, dict):
-        return "error" in result or result.get("is_error") is True
     if isinstance(result, list):
-        return any(_result_has_error(item) for item in result)
+        return bool(result) and all(_result_succeeded(item) for item in result)
+    if isinstance(result, dict):
+        if "error" in result:
+            return False
+        return result.get("success") is True or result.get("is_error") is False
     return False
 
 
@@ -1296,9 +1305,10 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
 
             # Execute custom functions. Collect the replies the model wrote in
             # advance; they stand in for the follow-up request only if every
-            # call carries one and succeeds.
+            # call opted in, carries one and succeeds. Never with structured
+            # output: a pre-written reply would bypass the schema.
             final_responses: list[str] = []
-            use_final_responses = bool(pending_tool_calls)
+            use_final_responses = bool(pending_tool_calls) and structure is None
             for tool_input in pending_tool_calls:
                 error_reporting = self.subentry.data.get(
                     CONF_TOOL_ERROR_REPORTING, DEFAULT_TOOL_ERROR_REPORTING
@@ -1328,7 +1338,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 (
                     tool_result_content,
                     media_parts,
-                    failed,
+                    succeeded,
                 ) = await self._execute_function_tool(
                     function_tool,
                     tool_input,
@@ -1341,8 +1351,12 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                 if media_parts:
                     tool_media_parts[tool_input.id] = media_parts
 
-                final_response = _get_final_response(tool_input)
-                if final_response is None or failed:
+                final_response = (
+                    _get_final_response(tool_input)
+                    if _declares_final_response(function_tool)
+                    else None
+                )
+                if final_response is None or not succeeded:
                     use_final_responses = False
                 else:
                     final_responses.append(final_response)
@@ -1539,7 +1553,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
         """Execute a custom function.
 
         Return the tool result, any media parts extracted from an MCP result,
-        and whether the function reported a failure.
+        and whether the function positively reported success.
         """
         arguments: dict[str, Any] = tool_input.tool_args
         error_reporting = self.subentry.data.get(
@@ -1564,9 +1578,9 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     exception_name=str(parse_error.get("exception", "ValueError")),
                 ),
                 [],
-                True,
+                False,
             )
-        if FINAL_RESPONSE_ARG in arguments:
+        if FINAL_RESPONSE_ARG in arguments and _declares_final_response(function_tool):
             # Reserved for the conversation loop; never pass it to functions
             arguments = {k: v for k, v in arguments.items() if k != FINAL_RESPONSE_ARG}
         function_config = function_tool["function"]
@@ -1627,7 +1641,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
             return (
                 _tool_error_content(self.entity_id, tool_input, err, error_reporting),
                 media_parts,
-                True,
+                False,
             )
         except Exception as err:  # pylint: disable=broad-except
             return (
@@ -1642,7 +1656,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     log_traceback=True,
                 ),
                 media_parts,
-                True,
+                False,
             )
 
         try:
@@ -1668,7 +1682,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     data=result_data,
                 ),
                 media_parts,
-                _result_has_error(result),
+                _result_succeeded(result),
             )
         except Exception as err:  # pylint: disable=broad-except
             return (
@@ -1684,7 +1698,7 @@ class ExtendedOpenAIBaseLLMEntity(ContextRecallMixin, ContextManagementMixin, En
                     log_traceback=True,
                 ),
                 [],
-                True,
+                False,
             )
 
     def should_run_in_background(self, arguments: dict[str, Any]) -> bool:
