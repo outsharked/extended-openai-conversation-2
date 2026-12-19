@@ -361,6 +361,29 @@ Reserved Parameters:
           type: integer
           minimum: 0
     ```
+- `final_response`: The reply to give the user once the function succeeds,
+  written by the model in the same call. It only takes effect on functions
+  whose spec declares it. When every tool call in a turn carries one and every
+  result explicitly reports success, it becomes the final answer and the
+  follow-up request to the LLM is skipped, which saves a full round trip
+  (tokens and latency) on simple commands like turning off a light. Explicit
+  success means `{"success": true}` for each native service call, or
+  `is_error: false` for an MCP tool. In every other case the model is asked as
+  usual: a failed call, an empty `list`, a `delay` (the call is only
+  scheduled), a result without a success flag, or an AI Task with structured
+  output. The argument is never passed to a function that declares it.
+  A script function returns `Success` by default, which is not explicit
+  success: to opt one in, set `_function_result` to `{success: true}`.
+  Only add it to functions whose result the model does not need to read, such
+  as `execute_services`: the model writes the reply before it sees the result.
+  Service calls are dispatched without waiting for them to finish, so success
+  means Home Assistant accepted the call; the follow-up request would see the
+  same result.
+  - ```yaml
+    final_response:
+      type: string
+      description: Short reply for the user, written as if the action already succeeded
+    ```
 
 ### Skills
 
